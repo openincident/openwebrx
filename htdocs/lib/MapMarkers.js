@@ -37,7 +37,8 @@ function MarkerManager() {
         'UAT'         : '&#9992;',
         'HDR'         : '&#9836;',
         'SONDE'       : '&#9906;',
-        'Meshtastic'  : '&#x2A07;'
+        'Meshtastic'  : '&#x2A07;',
+        'MaricopaMesh': '&#x2A07;'
     };
 
     // Marker type shown/hidden status

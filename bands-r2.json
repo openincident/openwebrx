@@ -237,7 +237,8 @@
       "q65": 432065000,
       "msk144": 432360000,
       "lora-aprs": 433775000,
-      "meshcom": 433175000
+      "meshcom": 433175000,
+      "maricopamesh": 433200000
     },
     "tags": ["hamradio"]
   },

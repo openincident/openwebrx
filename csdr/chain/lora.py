@@ -1,7 +1,7 @@
 from csdr.chain.demodulator import ServiceDemodulator, DialFrequencyReceiver
 from csdr.module.lora import LoraModule
 from pycsdr.types import Format
-from owrx.lora import LoraParser
+from owrx.lora import LoraParser, MaricopaMeshParser
 from owrx.meshtastic import MeshtasticParser
 from owrx.config import Config
 
@@ -85,3 +85,11 @@ class MeshComDemodulator(LoraDemodulator):
         super().__init__(sampleRate, [
             "-H", "1", "-W", "50", "-b", str(bw), "-s", "10", "-s", "11"
         ], LoraParser(service))
+
+
+class MaricopaMeshDemodulator(LoraDemodulator):
+    def __init__(self, sampleRate: int = 1000000, service: bool = False):
+        # MaricopaMesh 1.0: SF7, BW125, explicit header, CRC on, sync word 0x4D
+        super().__init__(sampleRate, [
+            "-H", "5", "-W", "50", "-b", "7", "-s", "7", "-X", "4D"
+        ], MaricopaMeshParser(service))
