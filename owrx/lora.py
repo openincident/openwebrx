@@ -1,9 +1,16 @@
 from owrx.toolbox import TextParser
 from owrx.reporting import ReportingEngine
 from owrx.aprs import AprsParser, thirdpartyeRegex
+from owrx.maricopamesh import decodeFrame, formatFrame, addr, BROADCAST
+from owrx.color import ColorCache
+from owrx.map import Map, LatLngLocation
+from owrx.bands import Bandplan
+from owrx.config import Config
+from datetime import datetime, timezone
 
 import base64
 import json
+import time
 
 import logging
 
@@ -75,3 +82,121 @@ class LoraParser(TextParser):
                 "data"        : info.encode("utf-8"),
                 "raw"         : "".join("{:02X}".format(x) for x in data),
             })
+
+
+class MaricopaMeshLocation(LatLngLocation):
+    def __init__(self, data):
+        super().__init__(data["lat"], data["lon"])
+        self.data = { k: v for k, v in data.items() if k in [
+            "symbol", "nickName", "comment", "battery", "uptime"
+        ]}
+        # Using same TTL as other semi-static map objects
+        pm  = Config.get()
+        ttl = pm["map_position_retention_time"]
+        self.data["ttl"] = data["timestamp"] + ttl * 1000
+
+    def __dict__(self):
+        res = super().__dict__()
+        res.update(self.data)
+        return res
+
+
+class MaricopaMeshParser(TextParser):
+    SYNC_WORD = 0x4D
+    DEDUP_TTL = 60
+    DEDUP_MAX = 4096
+
+    def __init__(self, service: bool = False):
+        super().__init__(filePrefix="MMSH", service=service)
+        self.colors    = ColorCache()
+        self.band      = None
+        self.seen      = {}
+        self.callsigns = {}
+
+    def setDialFrequency(self, frequency: int) -> None:
+        super().setDialFrequency(frequency)
+        self.band = Bandplan.getSharedInstance().findBand(frequency)
+
+    # Return TRUE if this frame was already shown (relayed copies)
+    def isDuplicate(self, frame) -> bool:
+        now = time.monotonic()
+        key = (frame["format"], frame["src"], frame["seq"], frame["type"])
+        if key in self.seen and now - self.seen[key] < self.DEDUP_TTL:
+            return True
+        self.seen[key] = now
+        if len(self.seen) > self.DEDUP_MAX:
+            cutoff = now - self.DEDUP_TTL
+            self.seen = { k: v for k, v in self.seen.items() if v > cutoff }
+        return False
+
+    def nodeName(self, node: int) -> str:
+        if node == BROADCAST:
+            return "ALL"
+        name = addr(node)
+        return self.callsigns[node] + "-" + name if node in self.callsigns else name
+
+    # Parse a MaricopaMesh frame received by LoraRX
+    def parse(self, msg: bytes):
+        # Must be LoraRX JSON with the MaricopaMesh sync word and valid LoRa CRC
+        try:
+            data = json.loads(msg)
+        except Exception:
+            return None
+        if data.get("net") != self.SYNC_WORD or data.get("crc", 0) < 1 or "payload" not in data:
+            return None
+        try:
+            frame = decodeFrame(base64.b64decode(data["payload"]))
+        except Exception as e:
+            logger.error("Failed decoding MaricopaMesh frame: %s", str(e))
+            return None
+
+        known = frame["format"] in ("1.0", "pre-1.0")
+        if known and self.isDuplicate(frame):
+            return None
+
+        # Remember station identification for labelling
+        if known and frame.get("callsign"):
+            self.callsigns[frame["src"]] = frame["callsign"]
+
+        out = {
+            "mode":      "MaricopaMesh",
+            "timestamp": round(datetime.now(timezone.utc).timestamp() * 1000),
+            "format":    frame["format"],
+            "summary":   frame.get("summary", ""),
+            "message":   formatFrame(frame),
+        }
+        if known:
+            out.update({
+                "src":     frame["src"],
+                "dst":     frame["dst"],
+                "via":     frame["via"],
+                "type":    frame["typeName"],
+                "srcName": self.nodeName(frame["src"]),
+                "dstName": self.nodeName(frame["dst"]),
+                "color":   self.colors.getColor(frame["src"]),
+                "symbol":  { "symbol": "r", "table": "/", "index": ord("r") - 33, "tableindex": ord("/") - 33 },
+            })
+        for key in ["level", "snr"]:
+            if key in data:
+                out[key] = data[key]
+        if self.frequency:
+            out["freq"] = self.frequency
+
+        # Nodes that report a position go on the map
+        if known and "lat" in frame and "lon" in frame:
+            loc = dict(out)
+            loc.update({
+                "lat":      frame["lat"],
+                "lon":      frame["lon"],
+                "nickName": self.nodeName(frame["src"]),
+                "comment":  frame.get("summary", ""),
+                "uptime":   frame.get("uptime"),
+            })
+            ts = datetime.fromtimestamp(out["timestamp"] / 1000, timezone.utc)
+            Map.getSharedInstance().updateLocation(
+                "MM-" + addr(frame["src"]), MaricopaMeshLocation(loc), "MaricopaMesh", self.band, timestamp=ts
+            )
+
+        # Report received frame
+        ReportingEngine.getSharedInstance().spot(out)
+        return out

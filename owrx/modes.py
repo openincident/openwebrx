@@ -409,6 +409,16 @@ class Modes(object):
             service=True,
             squelch=True
         ),
+        DigitalMode(
+            "maricopamesh",
+            "MaricopaMesh",
+            underlying=["empty"],
+            bandpass=None,
+            ifRate=1000000,
+            requirements=["lora"],
+            service=True,
+            squelch=True
+        ),
         # Radiosonde modes
         DigitalMode(
             "sonde-rs41",

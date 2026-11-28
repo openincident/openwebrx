@@ -433,6 +433,9 @@ class ServiceHandler(SdrSourceEventClient):
         elif mod == "meshcom":
             from csdr.chain.lora import MeshComDemodulator
             return MeshComDemodulator(service=True)
+        elif mod == "maricopamesh":
+            from csdr.chain.lora import MaricopaMeshDemodulator
+            return MaricopaMeshDemodulator(service=True)
         # NOAA-15 satellite has been retired, not operational
         #elif mod == "noaa-apt-15":
         #    from csdr.chain.satellite import NoaaAptDemodulator

@@ -1,6 +1,7 @@
 openwebrx (1.2.132) bullseye jammy; urgency=low
 
   * Now requiring Dablin 1.15, since we need S16 output.
+  * Added MaricopaMesh decoder (LoRa, 433.200MHz) with map positions.
   * Now treating "h00" APRS value as 100% humidity.
   * Now stopping TcpSource when Direwolf stops.
   * Fixed minor JavaScript WakeLock issue.

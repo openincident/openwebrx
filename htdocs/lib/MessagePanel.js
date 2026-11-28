@@ -1182,3 +1182,67 @@ $.fn.meshtasticMessagePanel = function() {
     }
     return this.data('panel');
 };
+
+MaricopaMeshMessagePanel = function(el) {
+    MessagePanel.call(this, el);
+    this.initClearTimer();
+}
+
+MaricopaMeshMessagePanel.prototype = Object.create(MessagePanel.prototype);
+
+MaricopaMeshMessagePanel.prototype.supportsMessage = function(message) {
+    return message['mode'] === 'MaricopaMesh';
+};
+
+MaricopaMeshMessagePanel.prototype.render = function() {
+    $(this.el).append($(
+        '<table>' +
+            '<thead><tr>' +
+                '<th class="timestamp">Time</th>' +
+                '<th class="src">From</th>' +
+                '<th class="dst">To</th>' +
+                '<th class="type">Type</th>' +
+                '<th class="data">Data</th>' +
+            '</tr></thead>' +
+            '<tbody></tbody>' +
+        '</table>'
+    ));
+};
+
+MaricopaMeshMessagePanel.prototype.pushMessage = function(msg) {
+    var bcolor = msg.color? msg.color : '#000';
+    var fcolor = msg.color? '#000' : '#FFF';
+    var tstamp = msg.timestamp? Utils.HHMMSS(msg.timestamp) : '';
+    var type   = msg.type || msg.format || '';
+    var data   = msg.summary || '';
+    var src    = msg.srcName || '';
+    var dst    = msg.dstName || '';
+
+    // Mark frames sent by pre-1.0 firmware
+    if (msg.format === 'pre-1.0') type += ' (old)';
+
+    // Link the sender to the map if it has a position there
+    src = Utils.linkToMap('MM-' + ('000' + (msg.src || 0).toString(16).toUpperCase()).slice(-4), Utils.htmlEscape(src));
+
+    // Append report
+    var $b = $(this.el).find('tbody');
+    $b.append($(
+        '<tr>' +
+            '<td class="timestamp">' + tstamp + '</td>' +
+            '<td class="src">' + src + '</td>' +
+            '<td class="dst">' + Utils.htmlEscape(dst) + '</td>' +
+            '<td class="type">' + Utils.htmlEscape(type) + '</td>' +
+            '<td class="data">' + Utils.htmlEscape(data) + '</td>' +
+        '</tr>'
+    ).css('background-color', bcolor).css('color', fcolor));
+
+    // Jump list to the last received message
+    this.scrollToBottom();
+};
+
+$.fn.maricopameshMessagePanel = function() {
+    if (!this.data('panel')) {
+        this.data('panel', new MaricopaMeshMessagePanel(this));
+    }
+    return this.data('panel');
+};

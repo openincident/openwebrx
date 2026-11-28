@@ -1,4 +1,5 @@
 **1.2.132**
+- Added MaricopaMesh decoder (LoRa, 433.200MHz) with map positions.
 - Now requiring Dablin 1.15, since we need S16 output.
 - Now treating "h00" APRS value as 100% humidity.
 - Now stopping TcpSource when Direwolf stops.

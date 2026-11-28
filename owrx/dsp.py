@@ -819,6 +819,9 @@ class DspManager(SdrSourceEventClient, ClientDemodulatorSecondaryDspEventClient)
         elif mod == "meshcom":
             from csdr.chain.lora import MeshComDemodulator
             return MeshComDemodulator()
+        elif mod == "maricopamesh":
+            from csdr.chain.lora import MaricopaMeshDemodulator
+            return MaricopaMeshDemodulator()
         elif mod == "sonde-mts01":
             from csdr.chain.sonde import Mts01Demodulator
             return Mts01Demodulator()
