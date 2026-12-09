@@ -1,0 +1,22 @@
+# ROUTE_ANNOUNCE (type 14) payloads received off the air 2026-12-09 07:11-07:24 MST by OpenWebRX+ 1.2.130
+# with LoraRX on Levi (433.200 MHz, SF7, BW125, sync 0x4D, LoRa CRC and frame CRC ok). Levi's installed
+# decoder predates type 14 and printed each payload as hex; header fields other than source were not
+# printed, so each line is: source address, payload hex. All were broadcast.
+113C 015e010076b0799c
+3BEA 015e010012d8fe05
+00A1 015e01004cd55416
+BDB6 015d02008ccfeebb
+F88A 015d02004bff31d4
+F962 015b0100c95cfd49
+F88A 015f01004bff31d4
+F962 015f0100c95cfd49
+00A1 015e01004cd55416
+113C 015e010076b0799c
+BDB6 015d02008ccfeebb
+3BEA 015b010012d8fe05
+113C 015f010076b0799c
+3BEA 015f010012d8fe05
+F962 015e0200c95cfd49
+F88A 015c01004bff31d4
+BDB6 015c01008ccfeebb
+00A1 015b01004cd55416

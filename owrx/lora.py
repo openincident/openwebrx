@@ -170,12 +170,14 @@ class MaricopaMeshParser(TextParser):
                 "src":     frame["src"],
                 "dst":     frame["dst"],
                 "via":     frame["via"],
-                "type":    frame["typeName"],
+                "type":    frame["typeName"] + (" " + frame["announceKind"] if "announceKind" in frame else ""),
                 "srcName": self.nodeName(frame["src"]),
                 "dstName": self.nodeName(frame["dst"]),
                 "color":   self.colors.getColor(frame["src"]),
                 "symbol":  { "symbol": "r", "table": "/", "index": ord("r") - 33, "tableindex": ord("/") - 33 },
             })
+        if frame.get("oldType"):
+            out["oldType"] = True
         for key in ["level", "snr"]:
             if key in data:
                 out[key] = data[key]
