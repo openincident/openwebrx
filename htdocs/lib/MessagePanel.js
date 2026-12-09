@@ -1218,8 +1218,9 @@ MaricopaMeshMessagePanel.prototype.pushMessage = function(msg) {
     var src    = msg.srcName || '';
     var dst    = msg.dstName || '';
 
-    // Mark frames sent by pre-1.0 firmware
-    if (msg.format === 'pre-1.0') type += ' (old)';
+    // Mark frames sent by pre-1.0 firmware, and frame types newer
+    // firmware no longer sends
+    if (msg.format === 'pre-1.0' || msg.oldType) type += ' (old)';
 
     // Link the sender to the map if it has a position there
     src = Utils.linkToMap('MM-' + ('000' + (msg.src || 0).toString(16).toUpperCase()).slice(-4), Utils.htmlEscape(src));

@@ -254,6 +254,194 @@ class MaricopaMeshCaptureTest(TestCase):
         self.assertEqual((s["summary"], s["nextHop"]), ("subscribe h:113c (Part 15 ISM)", 0x113C))
 
 
+class MaricopaMeshRouteAnnounceTest(TestCase):
+    """ROUTE_ANNOUNCE (type 14), format 1.1. Rules follow the firmware's
+    decoder, lib/mesh/route_announce.cpp."""
+
+    # docs/format_fingerprint.json vectors route_ann.*, format 1.1
+    REQUEST = "025a250000020003"
+    SHORT = "015a25000102a1b2"
+    WHOLE = "005a25000102c40b120002000100030002000403ff"
+    WITHDRAWAL = "035a2500000203ff000303ff"
+
+    def decode(self, payload_hex):
+        return decodeFrame(frame(0x1234, 0xFFFF, 14, payload_hex))
+
+    def good(self, payload_hex):
+        f = self.decode(payload_hex)
+        self.assertEqual((f["format"], f["typeName"]), ("1.0", "ROUTE_ANNOUNCE"))
+        self.assertNotIn("undecoded", f, f["summary"])
+        self.assertNotIn("oldType", f)
+        return f
+
+    def refused(self, payload_hex, reason):
+        f = self.decode(payload_hex)
+        self.assertTrue(f["undecoded"], f["summary"])
+        self.assertEqual(f["refused"], reason)
+        self.assertNotIn("error", f)
+        # The hex is the whole payload, cut by the summary length cap
+        want = "refused ({0}): {1}".format(reason, payload_hex)
+        self.assertEqual(f["summary"], want if len(want) <= 300 else want[:297] + "...")
+        return f
+
+    def testRequestVector(self):
+        f = self.good(self.REQUEST)
+        self.assertEqual((f["announceKind"], f["gap"], f["occupancy"], f["names"]), ("request", 320, 37, [2, 3]))
+        self.assertEqual(formatFrame(f),
+                         "1234>ALL ROUTE_ANNOUNCE: table request to 0002, 0003, gap 320 s, occupancy 37%")
+
+    def testShortVector(self):
+        f = self.good(self.SHORT)
+        self.assertEqual((f["announceKind"], f["version"], f["check"]), ("short", 0x0102, 0xA1B2))
+        self.assertEqual(f["summary"], "no change, table v258, gap 320 s, occupancy 37%, check A1B2")
+
+    def testWholePartVector(self):
+        f = self.good(self.WHOLE)
+        self.assertEqual((f["announceKind"], f["version"], f["check"]), ("whole", 0x0102, 0xC40B))
+        # Part byte 0x12: index 1 of 3 parts
+        self.assertEqual((f["part"], f["parts"]), (1, 3))
+        self.assertEqual(f["routes"], [{"addr": 2, "cost": 1}, {"addr": 3, "cost": 2}, {"addr": 4, "cost": None}])
+        self.assertEqual(f["summary"], "table v258 part 2/3, gap 320 s, occupancy 37%, check C40B: "
+                                       "0002(1), 0003(2), 0004(unreachable)")
+
+    def testWithdrawalVector(self):
+        f = self.good(self.WITHDRAWAL)
+        self.assertEqual((f["announceKind"], f["withdrawn"]), ("withdrawal", [2, 3]))
+        self.assertEqual(f["summary"], "withdrawn: 0002, 0003, gap 320 s, occupancy 37%")
+
+    def testStatedGap(self):
+        # count * 2^exponent seconds; non-canonical encodings read too
+        for code, seconds in ((0x01, 1), (0x1A, 20), (0x5A, 320), (0x5F, 480), (0x18, 16), (0x24, 16),
+                              (0x41, 16), (0xFF, 491520)):
+            f = self.good("01{0:02x}25000102a1b2".format(code))
+            self.assertEqual(f["gap"], seconds, hex(code))
+            self.assertIn("gap {0} s".format(seconds), f["summary"])
+
+    def testGapCountZeroRefused(self):
+        # All sixteen bytes with a count of 0, for every kind
+        for exponent in range(16):
+            for body in (self.REQUEST, self.SHORT, self.WHOLE, self.WITHDRAWAL):
+                self.refused(body[:2] + "{0:x}0".format(exponent) + body[4:], "stated gap 0")
+
+    def testOccupancy(self):
+        f = self.good("015aff000102a1b2")
+        self.assertIsNone(f["occupancy"])
+        self.assertIn("occupancy warming up", f["summary"])
+        for pct in (0, 100):
+            f = self.good("015a{0:02x}000102a1b2".format(pct))
+            self.assertEqual(f["occupancy"], pct)
+            self.assertIn("occupancy {0}%".format(pct), f["summary"])
+        # 101..254: the firmware ignores the figure and keeps the frame
+        for odd in (101, 200, 254):
+            f = self.good("015a{0:02x}000102a1b2".format(odd))
+            self.assertIsNone(f["occupancy"])
+            self.assertIn("occupancy unreadable ({0})".format(odd), f["summary"])
+
+    def testReservedBitsIgnored(self):
+        # Kind byte bits 2-7, byte 3, and cost word bits 10-15
+        f = self.good("fd5a25ff0102a1b2")
+        self.assertEqual(f["announceKind"], "short")
+        f = self.good("005a2500000affff00" + "0002" + "8001" + "0003" + "fc02")
+        self.assertEqual(f["routes"], [{"addr": 2, "cost": 1}, {"addr": 3, "cost": 2}])
+        f = self.good("035a2500" + "0002" + "ffff")
+        self.assertEqual(f["withdrawn"], [2])
+
+    def testEmptyTableIsATable(self):
+        # A restarted node says "I have nothing" in one part
+        f = self.good("005a25000001ffff00")
+        self.assertEqual((f["routes"], f["parts"], f["check"]), ([], 1, 0xFFFF))
+        self.assertTrue(f["summary"].endswith(": no routes"))
+
+    def testRuntsRefused(self):
+        for short in ("", "00", "015a25", self.SHORT[:-2], self.WHOLE[:16]):
+            f = self.decode(short)
+            self.assertTrue(f["undecoded"], short)
+            self.assertNotIn("error", f)
+        self.refused(self.SHORT[:-2], "too short")
+        self.refused(self.WHOLE[:16], "too short")
+        # Request and withdrawal need at least one item
+        self.refused("025a2500", "empty")
+        self.refused("035a2500", "empty")
+        self.refused("025a250000", "empty")
+
+    def testBadPartRefused(self):
+        self.refused("005a250001020304" + "21", "part 3 of 2")
+        self.good("005a250001020304" + "11")
+        self.refused("005a250001020304" + "f0", "part 16 of 1")
+        self.good("005a250001020304" + "ff")
+
+    def testOversizeRefused(self):
+        self.good("005a25000001ffff0f" + "00020001" * 57)
+        self.refused("005a25000001ffff0f" + "00020001" * 58, "58 items, at most 57")
+        self.good("025a2500" + "0002" * 16)
+        self.refused("025a2500" + "0002" * 17, "17 items, at most 16")
+        self.good("035a2500" + "000203ff" * 59)
+        self.refused("035a2500" + "000203ff" * 60, "60 items, at most 59")
+
+    def testWithdrawalWithLiveCostRefused(self):
+        self.refused("035a2500" + "000203ff" + "00030005", "withdrawal with a live cost")
+
+    def testPartialTrailingItemShownNotUsed(self):
+        f = self.good(self.WHOLE + "0005")
+        self.assertEqual(len(f["routes"]), 3)
+        self.assertEqual(f["trailing"], "0005")
+        self.assertIn("(+2 bytes)", f["summary"])
+        f = self.good(self.REQUEST + "00")
+        self.assertEqual((f["names"], f["trailing"]), ([2, 3], "00"))
+
+    def testShortExtraBytesShown(self):
+        f = self.good(self.SHORT + "beef")
+        self.assertEqual((f["version"], f["trailing"]), (0x0102, "beef"))
+
+    def testOldRoutingTagged(self):
+        f = decodeFrame(frame(0x0001, 0xFFFF, 1, "000100000002000100030002"))
+        self.assertTrue(f["oldType"])
+        self.assertEqual(f["typeName"], "ROUTING")
+        self.assertEqual(formatFrame(f), "0001>ALL ROUTING: routes: 0002(1), 0003(2) [old format]")
+        # A pre-1.0 frame is tagged once, by its format
+        f = decodeFrame(oldFrame(0x0001, 0xFFFF, 1, "000100000002000100030002"))
+        self.assertNotIn("oldType", f)
+        self.assertEqual(formatFrame(f).count("[old format]"), 1)
+
+    def testRandomAnnouncementsNeverRaise(self):
+        rng = random.Random(14)
+        for i in range(20000):
+            n = rng.choice([0, 1, 3, 4, 5, 8, 9, 10, 13, 40, 237, 240])
+            payload = bytes(rng.randrange(256) for _ in range(n))
+            f = decodeFrame(frame(rng.randrange(65536), 0xFFFF, 14, payload.hex()))
+            self.assertNotIn("error", f, payload.hex())
+            self.assertTrue(formatFrame(f).isprintable(), payload.hex())
+            self.assertLessEqual(len(f["summary"]), 300)
+
+
+class MaricopaMeshRouteAnnounceCaptureTest(TestCase):
+    """Type 14 payloads heard from the bench after its reflash to format 1.1."""
+
+    def setUp(self):
+        path = os.path.join(os.path.dirname(__file__), "maricopamesh_route_announce_capture.txt")
+        with open(path) as f:
+            rows = [l.split() for l in f if l.strip() and not l.startswith("#")]
+        self.frames = [decodeFrame(frame(int(src, 16), 0xFFFF, 14, payload)) for src, payload in rows]
+
+    def testAllDecode(self):
+        self.assertEqual(len(self.frames), 18)
+        for f in self.frames:
+            self.assertNotIn("undecoded", f, f["summary"])
+            self.assertEqual(f["announceKind"], "short")
+        self.assertEqual({f["src"] for f in self.frames}, {0x00A1, 0x113C, 0x3BEA, 0xBDB6, 0xF88A, 0xF962})
+
+    def testOneFrame(self):
+        f = [f for f in self.frames if f["src"] == 0x113C][0]
+        self.assertEqual(formatFrame(f), "113C>ALL ROUTE_ANNOUNCE: no change, table v30384, gap 448 s, "
+                                         "occupancy 1%, check 799C")
+
+    def testVersionAndCheckStablePerNode(self):
+        seen = {}
+        for f in self.frames:
+            seen.setdefault(f["src"], set()).add((f["version"], f["check"]))
+        self.assertTrue(all(len(v) == 1 for v in seen.values()), seen)
+
+
 class MaricopaMeshReviewRegressionTest(TestCase):
     """Defects found by review, each pinned with the frame that exposed it."""
 

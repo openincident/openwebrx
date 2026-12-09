@@ -1,9 +1,10 @@
 #
 # MaricopaMesh frame decoder (receive only).
 #
-# Decodes MaricopaMesh 1.0 LoRa frames, as delivered by LoraRX, into a
+# Decodes MaricopaMesh 1.x LoRa frames, as delivered by LoraRX, into a
 # dictionary with a one-line human readable summary. Pre-1.0 frames
-# (12-byte header) are recognised and labelled. Nothing here raises on
+# (12-byte header) are recognised and labelled, as are frame types that
+# format 1.1 retired (the old ROUTING broadcast, replaced by ROUTE_ANNOUNCE). Nothing here raises on
 # bad input: unknown or malformed payloads are reported as hex.
 #
 # Frame (1.0): "MR", src u16, dst u16, via u16, type u8, flags u8, ttl u8,
@@ -25,11 +26,15 @@ OLD_CRC_INIT = 0xFFFF  # firmware 0.4 .. 0.14
 TYPE_NAMES = [
     "DATA", "ROUTING", "ADDRESS_CLAIM", "ADDRESS_CONFLICT", "NEGOTIATE",
     "PUBSUB_CONTROL", "ID_BEACON", "ACK", "TIME_SYNC", "COMMAND",
-    "TRANSPORT", "COURIER", "TIME_REQUEST", "NODE_INFO",
+    "TRANSPORT", "COURIER", "TIME_REQUEST", "NODE_INFO", "ROUTE_ANNOUNCE",
 ]
 (DATA, ROUTING, ADDRESS_CLAIM, ADDRESS_CONFLICT, NEGOTIATE, PUBSUB_CONTROL,
  ID_BEACON, ACK, TIME_SYNC, COMMAND, TRANSPORT, COURIER, TIME_REQUEST,
- NODE_INFO) = range(14)
+ NODE_INFO, ROUTE_ANNOUNCE) = range(15)
+
+# Types that format 1.1 firmware no longer sends: heard only from nodes
+# still running an older 1.x image, so they are tagged as old
+RETIRED_TYPES = (ROUTING,)
 
 FLAG_PRIORITY    = 0x80
 FLAG_COMPRESSED  = 0x40
@@ -55,6 +60,15 @@ FIX_AGES = ["<10s", "<1m", "<10m", "<1h", "old"]
 
 class Truncated(Exception):
     pass
+
+
+class Refused(Exception):
+    """A payload that is well delimited but breaks its format's rules: the
+    frame is shown as hex with the reason, never half decoded."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
 
 
 class _Buf:
@@ -164,6 +178,98 @@ def _routing(b: _Buf, hdr):
         "{0}({1})".format(addr(r["addr"]), "poison" if r["cost"] == 0xFFFF else r["cost"]) for r in peers
     )
     return "routes: " + (text or "none"), {"routes": routes}
+
+
+# ROUTE_ANNOUNCE (type 14, format 1.1). Every kind starts with 4 bytes:
+# kind (bits 0-1, the rest reserved), stated gap (high nibble exponent,
+# low nibble count: count * 2^exponent seconds, count 0 invalid), the
+# sender's channel occupancy (0..100 percent, 255 not known yet, 101..254
+# ignored) and a reserved byte. Then, by kind:
+#   whole table part: version u16, check u16, part byte (high nibble index,
+#                     low nibble count-1), 0..57 entries
+#   short:            version u16, check u16 (later bytes ignored)
+#   request:          1..16 addresses whose tables are wanted
+#   withdrawal:       1..59 entries, every one unreachable
+# An entry is destination u16 then a cost word whose low 10 bits are the
+# cost, 0x3FF meaning unreachable. A partial trailing entry is not used.
+ANNOUNCE_KINDS = ["whole", "short", "request", "withdrawal"]
+ANNOUNCE_UNREACHABLE = 0x3FF
+ANNOUNCE_MAX_ITEMS = {0: 57, 2: 16, 3: 59}
+OCCUPANCY_UNKNOWN = 255
+
+
+def announceGap(code: int) -> int:
+    """Seconds stated by a gap byte; 0 for an invalid byte (count 0)."""
+    return (code & 0x0F) << (code >> 4)
+
+
+def _announce_entry(b: _Buf):
+    dest, word = b.u16(), b.u16()
+    cost = word & ANNOUNCE_UNREACHABLE
+    return {"addr": dest, "cost": None if cost == ANNOUNCE_UNREACHABLE else cost}
+
+
+def _route_announce(b: _Buf, hdr):
+    if b.left() < 4:
+        raise Refused("too short")
+    first, gap, occupancy = b.u8(), b.u8(), b.u8()
+    b.u8()  # reserved
+    kind = first & 0x03
+    if not announceGap(gap):
+        raise Refused("stated gap 0")
+    fields = {"announceKind": ANNOUNCE_KINDS[kind], "gap": announceGap(gap),
+              "occupancy": occupancy if occupancy <= 100 else None}
+    tail = ["gap {0} s".format(fields["gap"])]
+    if occupancy <= 100:
+        tail.append("occupancy {0}%".format(occupancy))
+    elif occupancy == OCCUPANCY_UNKNOWN:
+        tail.append("occupancy warming up")
+    else:
+        tail.append("occupancy unreadable ({0})".format(occupancy))
+
+    if kind in (0, 1):
+        if b.left() < (5 if kind == 0 else 4):
+            raise Refused("too short")
+        fields["version"], fields["check"] = b.u16(), b.u16()
+        tail.append("check {0:04X}".format(fields["check"]))
+    if kind == 1:
+        # Bytes after the 8th are room for later additions: left for the
+        # caller to show as extra bytes
+        return "no change, table v{0}, {1}".format(fields["version"], ", ".join(tail)), fields
+    if kind == 0:
+        part = b.u8()
+        fields["part"], fields["parts"] = part >> 4, (part & 0x0F) + 1
+        if fields["part"] >= fields["parts"]:
+            raise Refused("part {0} of {1}".format(fields["part"] + 1, fields["parts"]))
+
+    size = 2 if kind == 2 else 4
+    count = b.left() // size
+    if count < (0 if kind == 0 else 1):
+        raise Refused("empty")
+    if count > ANNOUNCE_MAX_ITEMS[kind]:
+        raise Refused("{0} items, at most {1}".format(count, ANNOUNCE_MAX_ITEMS[kind]))
+    # A partial trailing item stays in the buffer and is shown as extra bytes
+
+    if kind == 2:
+        names = [b.u16() for _ in range(count)]
+        fields["names"] = names
+        return ("table request to {0}, {1}".format(", ".join(addr(n) for n in names), ", ".join(tail)),
+                fields)
+
+    entries = [_announce_entry(b) for _ in range(count)]
+    if kind == 3:
+        if any(e["cost"] is not None for e in entries):
+            raise Refused("withdrawal with a live cost")
+        fields["withdrawn"] = [e["addr"] for e in entries]
+        return ("withdrawn: {0}, {1}".format(", ".join(addr(e["addr"]) for e in entries), ", ".join(tail)),
+                fields)
+
+    fields["routes"] = entries
+    text = ", ".join(
+        "{0}({1})".format(addr(e["addr"]), "unreachable" if e["cost"] is None else e["cost"]) for e in entries
+    )
+    return ("table v{0} part {1}/{2}, {3}: {4}".format(
+        fields["version"], fields["part"] + 1, fields["parts"], ", ".join(tail), text or "no routes"), fields)
 
 
 def _id_beacon(b: _Buf, hdr):
@@ -514,7 +620,7 @@ DECODERS = {
     DATA: _data, ROUTING: _routing, ADDRESS_CLAIM: _address_claim, ADDRESS_CONFLICT: _address_conflict,
     NEGOTIATE: _negotiate, PUBSUB_CONTROL: _pubsub_control, ID_BEACON: _id_beacon, ACK: _ack,
     TIME_SYNC: _time_sync, COMMAND: _command, TRANSPORT: _transport, COURIER: _courier,
-    TIME_REQUEST: _time_request, NODE_INFO: _node_info,
+    TIME_REQUEST: _time_request, NODE_INFO: _node_info, ROUTE_ANNOUNCE: _route_announce,
 }
 
 
@@ -531,7 +637,7 @@ def _header(raw: bytes, old: bool):
             "flags": flags, "ttl": ttl, "seq": seq}
 
 
-HEADER_KEYS = ("format", "length", "src", "dst", "via", "type", "typeName", "flags", "ttl", "seq")
+HEADER_KEYS = ("format", "length", "src", "dst", "via", "type", "typeName", "flags", "ttl", "seq", "oldType")
 
 
 def _payload(out: dict, payload: bytes):
@@ -580,6 +686,11 @@ def _payloadPrefixes(out: dict, payload: bytes):
             result = decoder(b, out)
         except Truncated:
             result = None
+        except Refused as e:
+            out["summary"] = "refused ({0}): {1}".format(e.reason, payload.hex() or "(empty)")
+            out["undecoded"] = True
+            out["refused"] = e.reason
+            return
     if result is None:
         out["summary"] = payload.hex() or "(empty)"
         out["undecoded"] = True
@@ -607,6 +718,8 @@ def decodeFrame(raw) -> dict:
     if crc16(body, CRC_INIT) == want and len(raw) >= HEADER_LEN + 2:
         out["format"] = "1.0"
         out.update(_header(raw, old=False))
+        if out["type"] in RETIRED_TYPES:
+            out["oldType"] = True
         _payload(out, body[HEADER_LEN:])
     elif crc16(body, OLD_CRC_INIT) == want:
         out["format"] = "pre-1.0"
@@ -624,7 +737,7 @@ def formatFrame(frame: dict) -> str:
         if frame["via"] != frame["src"]:
             line = "{0}>{1} via {2} {3}: {4}".format(addr(frame["src"]), addr(frame["dst"]), addr(frame["via"]),
                                                       frame["typeName"], frame["summary"])
-        if frame["format"] == "pre-1.0":
+        if frame["format"] == "pre-1.0" or frame.get("oldType"):
             line += " [old format]"
         return line
     return "{0} frame: {1}".format(frame.get("format", "unknown"), frame.get("summary", ""))
