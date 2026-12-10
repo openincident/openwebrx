@@ -87,7 +87,9 @@ class LoraParser(TextParser):
 class MaricopaMeshLocation(LatLngLocation):
     def __init__(self, data):
         super().__init__(data["lat"], data["lon"])
-        self.data = { k: v for k, v in data.items() if k in [
+        # Keys left out when unknown, so the map popup skips them rather
+        # than showing "null"
+        self.data = { k: v for k, v in data.items() if v is not None and k in [
             "symbol", "nickName", "comment", "battery", "uptime"
         ]}
         # Using same TTL as other semi-static map objects
@@ -105,6 +107,9 @@ class MaricopaMeshParser(TextParser):
     SYNC_WORD = 0x4D
     DEDUP_TTL = 60
     DEDUP_MAX = 4096
+    # A health line older than this is not shown next to a new position
+    # (three 5-minute health periods)
+    HEALTH_TTL = 900
 
     def __init__(self, service: bool = False):
         super().__init__(filePrefix="MMSH", service=service)
@@ -112,6 +117,11 @@ class MaricopaMeshParser(TextParser):
         self.band      = None
         self.seen      = {}
         self.callsigns = {}
+        # Last health report per node: {src: (monotonic time, summary, uptime, battery V)}.
+        # A node whose sensor block does not fit in its health frame sends the
+        # position separately on h:<addr>:s, so the health part reaches the
+        # map popup from here.
+        self.health    = {}
 
     def setDialFrequency(self, frequency: int) -> None:
         super().setDialFrequency(frequency)
@@ -134,6 +144,30 @@ class MaricopaMeshParser(TextParser):
             return "ALL"
         name = addr(node)
         return self.callsigns[node] + "-" + name if node in self.callsigns else name
+
+    def rememberHealth(self, frame) -> None:
+        # Health battery is in mV; the map popup shows volts
+        battery = frame["battery"] / 1000 if "battery" in frame else None
+        self.health[frame["src"]] = (time.monotonic(), frame.get("summary", ""), frame.get("uptime"), battery)
+        if len(self.health) > self.DEDUP_MAX:
+            cutoff = time.monotonic() - self.HEALTH_TTL
+            self.health = { k: v for k, v in self.health.items() if v[0] > cutoff }
+
+    # Comment, uptime and battery for the map popup of a frame that carries a position
+    def popupDetails(self, frame) -> dict:
+        if "health" in frame:
+            # Position inside the health frame: everything is in this frame
+            _, summary, uptime, battery = self.health[frame["src"]]
+            return { "comment": summary, "uptime": uptime, "battery": battery }
+        # Position on its own sensor frame (h:<addr>:s): show it after the
+        # node's latest health line, as the single-frame route would read
+        summary = frame.get("summary", "")
+        last = self.health.get(frame["src"])
+        if last is None or time.monotonic() - last[0] > self.HEALTH_TTL:
+            return { "comment": summary }
+        prefix = frame.get("topic", "") + ": "
+        sensors = summary[len(prefix):] if summary.startswith(prefix) else summary
+        return { "comment": last[1] + ", " + sensors, "uptime": last[2], "battery": last[3] }
 
     # Parse a MaricopaMesh frame received by LoraRX
     def parse(self, msg: bytes):
@@ -184,6 +218,10 @@ class MaricopaMeshParser(TextParser):
         if self.frequency:
             out["freq"] = self.frequency
 
+        # Remember the node's latest health report for its map popup
+        if known and "health" in frame:
+            self.rememberHealth(frame)
+
         # Nodes that report a position go on the map
         if known and "lat" in frame and "lon" in frame:
             loc = dict(out)
@@ -191,9 +229,8 @@ class MaricopaMeshParser(TextParser):
                 "lat":      frame["lat"],
                 "lon":      frame["lon"],
                 "nickName": self.nodeName(frame["src"]),
-                "comment":  frame.get("summary", ""),
-                "uptime":   frame.get("uptime"),
             })
+            loc.update(self.popupDetails(frame))
             ts = datetime.fromtimestamp(out["timestamp"] / 1000, timezone.utc)
             Map.getSharedInstance().updateLocation(
                 "MM-" + addr(frame["src"]), MaricopaMeshLocation(loc), "MaricopaMesh", self.band, timestamp=ts
